@@ -171,7 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSLog("Keystone: hold-for-Caps-Lock tap unavailable (Input Monitoring not granted?)")
             }
         case (true, .press):
-            holdForCapsMonitor.stop()
+            holdForCapsMonitor.keyCode = nil
+            holdForCapsMonitor.stopTap()
             holdFedByPhysicalKeys = true
         default:
             holdForCapsMonitor.stop()

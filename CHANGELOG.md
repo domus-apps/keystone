@@ -4,6 +4,14 @@ All notable changes to Keystone are documented here. The release workflow publis
 
 Keep each bullet on a single line: release notes render line breaks literally (both on GitHub and in the update dialog), so wrapped lines would break mid-sentence.
 
+## 1.7.1
+
+### Fixed
+
+- With Hold for real Caps Lock on, a quick tap could turn on Caps Lock and type in capitals.
+- With Hold for real Caps Lock on, the Caps Lock light could stay lit or flicker.
+- With Hold for real Caps Lock on, Keystone could keep using CPU until it was quit.
+
 ## 1.7.0
 
 ### Added

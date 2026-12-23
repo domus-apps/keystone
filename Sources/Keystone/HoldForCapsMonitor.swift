@@ -18,15 +18,46 @@ import IOKit.hidsystem
    this reuses the same Input Monitoring permission. Without the grant,
    start() fails and everything behaves as if the feature were off. */
 final class HoldForCapsMonitor {
-    /// The destination key's virtual keycode (KeyRemap.FunctionKey.keyCode).
-    var keyCode: Int64 = 0x50
+    /// Nil while PhysicalKeyMonitor supplies the press and release directly.
+    var keyCode: Int64? = KeyRemap.FunctionKey.f19.keyCode {
+        didSet {
+            /* Changing the key or the input path can strand the old key-up.
+               Reapplying the same mapping must preserve a hold in progress. */
+            if keyCode != oldValue { settlePress() }
+        }
+    }
 
+    /// What the monitor does to the machine, replaceable so tests can run
+    /// it without touching the keyboard or the input source.
+    struct Effects {
+        var targetForToggle: () -> Bool = CapsLockState.targetForToggle
+        var apply: (Bool) -> Void = CapsLockState.apply
+        var setLEDs: (Bool) -> Void = CapsLockState.setLEDs
+        var selectSource: (String) -> Void = InputSourceSwitcher.select(id:)
+    }
+
+    private let effects: Effects
     /* Long enough that fast tap-switchers never trip it, short enough
        that engaging Caps Lock doesn't feel like a wait. */
-    private static let holdThreshold: TimeInterval = 0.5
+    private let holdThreshold: TimeInterval
+    /* A key-up can get lost for good (secure input coming on mid-press, a
+       keyboard disconnecting). Nothing holds Caps Lock this long on
+       purpose, so past it the LED refresh gives up instead of running
+       until Keystone quits. */
+    private let ledRefreshLimit: TimeInterval
+
+    init(
+        effects: Effects = Effects(), holdThreshold: TimeInterval = 0.5,
+        ledRefreshLimit: TimeInterval = 5
+    ) {
+        self.effects = effects
+        self.holdThreshold = holdThreshold
+        self.ledRefreshLimit = ledRefreshLimit
+    }
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    /// Non-nil while tracking a press, even after the hold threshold.
     private var pendingHold: DispatchWorkItem?
     /// The source the press started on, captured before the switch
     /// (the system shortcut, or SwitchKeyMonitor — both run after this
@@ -90,10 +121,21 @@ final class HoldForCapsMonitor {
         return true
     }
 
+    /// The feature is off: end the press under way and forget the
+    /// engagement, so turning it back on later starts clean.
     func stop() {
-        pendingHold?.cancel()
-        pendingHold = nil
-        sourceAtPress = nil
+        stopTap()
+        settlePress()
+        capsEngaged = false
+    }
+
+    /// Stops watching the function key only. The press path has no tap but
+    /// still feeds pressed()/released(), and its engagement must survive
+    /// the re-syncs that call this.
+    func stopTap() {
+        guard eventTap != nil else { return }
+        /* The key-up of a press this tap saw won't be seen anymore. */
+        settlePress()
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         }
@@ -105,19 +147,54 @@ final class HoldForCapsMonitor {
     }
 
     deinit {
-        stop()
+        stopTap()
+        endPress()
     }
 
-    private func handle(type: CGEventType, event: CGEvent) {
+    /// Forgets the press: no hold will engage from it, and no timer
+    /// outlives it.
+    private func endPress() {
+        pendingHold?.cancel()
+        pendingHold = nil
+        sourceAtPress = nil
+        capsTarget = nil
+        ledRefresh?.invalidate()
+        ledRefresh = nil
+    }
+
+    /// Ends the press; a hold that had engaged still gets the state its LED
+    /// was already showing.
+    private func settlePress() {
+        let target = capsTarget
+        endPress()
+        guard let target else { return }
+        /* A beat after the release, so the write lands once the driver has
+           finished its own key-up bookkeeping. */
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [effects] in
+            effects.apply(target)
+        }
+    }
+
+    func handle(type: CGEventType, event: CGEvent) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             /* The system pauses taps it thinks are stuck; resume. */
             if let eventTap {
                 CGEvent.tapEnable(tap: eventTap, enable: true)
             }
+            /* The key-up may have gone by while the tap was off. */
+            settlePress()
 
         case .keyDown, .keyUp:
             guard event.getIntegerValueField(.keyboardEventKeycode) == keyCode else {
+                return
+            }
+            /* The release counts whatever else is down by then: going from
+               the switch straight into a capital has ⇧ down before Caps
+               Lock is up. Ignoring that key-up turned a quick tap into a
+               hold, with real Caps Lock and an endless LED refresh. */
+            if type == .keyUp {
+                released()
                 return
             }
             /* Chords (⌘F19 and friends) are someone else's shortcut.
@@ -128,15 +205,11 @@ final class HoldForCapsMonitor {
             ]
             guard event.flags.intersection(modifiers).isEmpty else { return }
 
-            if type == .keyDown {
-                /* Autorepeats of the held key carry no new information. */
-                guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else {
-                    return
-                }
-                pressed()
-            } else {
-                released()
+            /* Autorepeats of the held key carry no new information. */
+            guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else {
+                return
             }
+            pressed()
 
         default:
             break
@@ -148,49 +221,56 @@ final class HoldForCapsMonitor {
     /// The tap path calls this itself (head-inserted, so ahead of the
     /// system shortcut); the press path is fed from PhysicalKeyMonitor.
     func pressed() {
+        /* Normally a no-op; if the last key-up never came, its press must
+           not leave a hold or a timer behind this one. */
+        settlePress()
         sourceAtPress = Self.currentSourceID()
-        capsTarget = nil
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             /* LED only at the threshold: writing the STATE while
                the key is down is rejected by the pressing
                keyboard's driver AND makes it stomp the LED — the
                engage-flicker. State lands at key-up instead. */
-            let target = CapsLockState.targetForToggle()
+            let target = self.effects.targetForToggle()
             self.capsTarget = target
             self.capsEngaged = target
-            CapsLockState.setLEDs(target)
-            let timer = Timer(timeInterval: 0.06, repeats: true) { _ in
-                CapsLockState.setLEDs(target)
+            self.effects.setLEDs(target)
+            let giveUp = DispatchTime.now() + self.ledRefreshLimit
+            let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] timer in
+                guard let self, self.ledRefresh === timer else {
+                    timer.invalidate()
+                    return
+                }
+                guard DispatchTime.now() < giveUp else {
+                    /* With no key-up, commit the indicated state once and
+                       relinquish it. A later tap must respect external changes. */
+                    self.endPress()
+                    self.capsEngaged = false
+                    self.effects.apply(target)
+                    return
+                }
+                self.effects.setLEDs(target)
             }
             RunLoop.main.add(timer, forMode: .common)
             self.ledRefresh = timer
             /* Undo the switch the key-down performed: back to the
                language the hold started on. */
             if let source = self.sourceAtPress {
-                InputSourceSwitcher.select(id: source)
+                self.effects.selectSource(source)
             }
         }
         pendingHold = work
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + Self.holdThreshold, execute: work)
+            deadline: .now() + holdThreshold, execute: work)
     }
 
     /// The key came up.
     func released() {
-        pendingHold?.cancel()
-        pendingHold = nil
-        sourceAtPress = nil
-        ledRefresh?.invalidate()
-        ledRefresh = nil
-        if let target = capsTarget {
-            capsTarget = nil
-            /* A beat after the release, so the write lands once the
-               driver has finished its own key-up bookkeeping. */
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                CapsLockState.apply(target)
-            }
-        } else if capsEngaged {
+        /* A shortcut we ignored, or a late key-up after cleanup. */
+        guard pendingHold != nil else { return }
+        let endsHold = capsTarget != nil
+        settlePress()
+        if !endsHold, capsEngaged {
             /* A tap while engaged: the input-source switch it
                triggered knocks caps off the tapped keyboard, so
                put everything back — immediately, and twice more,
@@ -199,11 +279,11 @@ final class HoldForCapsMonitor {
                first shot that lands closes the lowercase gap.
                (Async: apply spawns hidutil, too slow for a tap
                callback.) */
-            DispatchQueue.main.async { CapsLockState.apply(true) }
+            DispatchQueue.main.async { [effects] in effects.apply(true) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 [weak self] in
                 guard let self, self.capsEngaged else { return }
-                CapsLockState.apply(true)
+                self.effects.apply(true)
             }
             /* Last shot doubles as the disengage check: caps gone
                everywhere despite the re-asserts means some other
@@ -212,10 +292,10 @@ final class HoldForCapsMonitor {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 [weak self] in
                 guard let self, self.capsEngaged else { return }
-                if CapsLockState.targetForToggle() {
+                if self.effects.targetForToggle() {
                     self.capsEngaged = false
                 } else {
-                    CapsLockState.apply(true)
+                    self.effects.apply(true)
                 }
             }
         }
